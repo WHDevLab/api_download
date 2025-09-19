@@ -89,6 +89,9 @@ func proxyHandler(c *gin.Context) {
 	// 设置响应头
 	c.Writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+		if contentType == "image/webp" {
+			contentType = "image/jpg"
+		}
 		c.Writer.Header().Set("Content-Type", contentType)
 	}
 
