@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,61 @@ func main() {
 	log.Fatal(r.Run(":" + port))
 }
 
+// 获取文件大小（通过HEAD请求）
+func getFileSize(url string) (int64, error) {
+	req, err := http.NewRequest("HEAD", url, nil)
+	if err != nil {
+		return 0, err
+	}
+
+	// 设置请求头（部分服务器需要User-Agent才能响应HEAD请求）
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
+
+	client := &http.Client{
+		Timeout: 10 * time.Second, // HEAD请求超时不宜过长
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	// 若服务器不支持HEAD，尝试用GET请求的响应头（只读取头，不下载内容）
+	if resp.StatusCode == http.StatusMethodNotAllowed {
+		req, err = http.NewRequest("GET", url, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("Range", "bytes=0-0") // 只请求第一个字节，获取文件大小
+		resp, err = client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("远程服务器返回 %d 状态码", resp.StatusCode)
+	}
+
+	contentLength := resp.Header.Get("Content-Length")
+	if contentLength == "" {
+		return 0, fmt.Errorf("未获取到Content-Length")
+	}
+
+	return strconv.ParseInt(contentLength, 10, 64)
+}
+
+const (
+	smallFileThreshold = 50 * 1024 * 1024   // 小文件阈值：50MB
+	smallClientTimeout = 60 * time.Second   // 小文件客户端超时
+	largeClientTimeout = 3600 * time.Second // 大文件客户端超时
+	smallWriteTimeout  = 120 * time.Second  // 小文件写入超时
+	largeWriteTimeout  = 3600 * time.Second // 大文件写入超时
+	defaultTimeout     = 30 * time.Second   // 默认超时（无法获取文件大小时）
+)
+
 // 代理下载处理函数
 func proxyHandler(c *gin.Context) {
 	// 从URL参数获取远程资源URL
@@ -44,15 +100,24 @@ func proxyHandler(c *gin.Context) {
 	}
 
 	// 验证URL有效性
-	_, err := url.ParseRequestURI(targetURL)
+	parsedURL, err := url.ParseRequestURI(targetURL)
 	if err != nil {
 		c.Status(http.StatusBadRequest)
 		c.Writer.WriteString(fmt.Sprintf("错误: 无效的URL - %v", err))
 		return
 	}
 
+	fileSize, err := getFileSize(parsedURL.String())
+	if err != nil {
+		log.Printf("获取文件大小失败，使用默认超时: %v", err)
+		fileSize = -1 // 标记为未知大小
+	}
+
+	// 步骤2：根据文件大小动态设置超时
+	clientTimeout, _ := getDynamicTimeouts(fileSize)
+
 	// 创建HTTP客户端并设置超时
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: clientTimeout}
 
 	// 创建请求
 	req, err := http.NewRequest("GET", targetURL, nil)
@@ -87,6 +152,22 @@ func proxyHandler(c *gin.Context) {
 	filename := extractFilename(targetURL, resp.Header.Get("Content-Disposition"))
 
 	// 设置响应头
+	var contentLength string
+	if fileSize > 0 {
+		contentLength = strconv.FormatInt(fileSize, 10)
+	} else {
+		contentLength = resp.Header.Get("Content-Length")
+	}
+
+	if contentLength != "" {
+		// 确保设置Content-Length，不使用分块传输
+		c.Writer.Header().Set("Content-Length", contentLength)
+		// 移除可能存在的分块传输头
+		c.Writer.Header().Del("Transfer-Encoding")
+	} else {
+		// 确实无法获取大小，才使用分块传输
+		c.Writer.Header().Set("Transfer-Encoding", "chunked")
+	}
 	c.Writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		if contentType == "image/webp" {
@@ -137,4 +218,19 @@ func extractFilename(urlStr, contentDisposition string) string {
 	}
 
 	return filename
+}
+
+func getDynamicTimeouts(fileSize int64) (clientTimeout, writeTimeout time.Duration) {
+	if fileSize == -1 {
+		// 未知大小，使用默认超时
+		return defaultTimeout, defaultTimeout
+	}
+
+	if fileSize < smallFileThreshold {
+		// 小文件
+		return smallClientTimeout, smallWriteTimeout
+	} else {
+		// 大文件
+		return largeClientTimeout, largeWriteTimeout
+	}
 }
